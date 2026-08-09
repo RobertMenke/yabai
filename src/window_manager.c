@@ -1632,18 +1632,20 @@ bool window_manager_add_existing_application_windows(struct space_manager *sm, s
 {
     bool result = false;
 
-    int global_window_count = 0;
+    int global_window_count = -1;
     uint32_t *global_window_list = window_manager_existing_application_window_list(application, &global_window_count);
     if (!global_window_list) {
 
         //
-        // NOTE(RobertMenke): An empty list means the window server has no windows for this application
-        // and there is nothing left to resolve. A null list with a non-zero count instead means we
-        // failed to read the display or space list, which is transient and says nothing about this
-        // application, so leave it on the refresh list.
+        // NOTE(RobertMenke): The count is only written once the window list has actually been copied
+        // from the window server; zero means it was copied and is empty, so there is nothing left to
+        // resolve for this application. A count that was never written means we failed to read the
+        // display, space or window list, which says nothing about this application, so it stays on
+        // the refresh list.
         //
 
         if (refresh_index != -1 && global_window_count == 0) {
+            debug("%s: window server reports no windows for %s\n", __FUNCTION__, application->name);
             buf_del(wm->applications_to_refresh, refresh_index);
             result = true;
         }
