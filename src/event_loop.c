@@ -563,7 +563,10 @@ static EVENT_HANDLER(WINDOW_CREATED)
     if (!application) { CFRelease(context); return; }
 
     struct window *window = window_manager_create_and_add_window(&g_space_manager, &g_window_manager, application, context, window_id, true);
-    if (!window) return;
+    if (!window) {
+        window_manager_queue_application_for_refresh(&g_window_manager, application);
+        return;
+    }
 
     int rule_len = buf_len(g_window_manager.rules);
     for (int i = 0; i < rule_len; ++i) {

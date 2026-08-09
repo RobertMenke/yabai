@@ -1543,6 +1543,17 @@ out:
     return window;
 }
 
+void window_manager_queue_application_for_refresh(struct window_manager *wm, struct application *application)
+{
+    for (int i = 0; i < buf_len(wm->applications_to_refresh); ++i) {
+        if (wm->applications_to_refresh[i] == application) return;
+    }
+
+    debug("%s: queued %s for a window refresh\n", __FUNCTION__, application->name);
+    application->refresh_attempts = 0;
+    buf_push(wm->applications_to_refresh, application);
+}
+
 struct window **window_manager_add_application_windows(struct space_manager *sm, struct window_manager *wm, struct application *application, int *count)
 {
     *count = 0;
@@ -1551,6 +1562,7 @@ struct window **window_manager_add_application_windows(struct space_manager *sm,
 
     int window_count = CFArrayGetCount(window_list);
     struct window **list = ts_alloc_list(struct window *, window_count);
+    bool unresolved_window = false;
 
     for (int i = 0; i < window_count; ++i) {
         AXUIElementRef window_ref = CFArrayGetValueAtIndex(window_list, i);
@@ -1560,6 +1572,7 @@ struct window **window_manager_add_application_windows(struct space_manager *sm,
 
         struct window *window = window_manager_create_and_add_window(sm, wm, application, CFRetain(window_ref), window_id, true);
         if (window) list[(*count)++] = window;
+        else         unresolved_window = true;
     }
 
     int rule_len = buf_len(wm->rules);
@@ -1574,6 +1587,8 @@ struct window **window_manager_add_application_windows(struct space_manager *sm,
     }
 
     CFRelease(window_list);
+    if (unresolved_window) window_manager_queue_application_for_refresh(wm, application);
+
     return list;
 }
 
@@ -1604,18 +1619,43 @@ static uint32_t *window_manager_existing_application_window_list(struct applicat
     return space_list ? space_window_list_for_connection(space_list, space_count, application ? application->connection : 0, window_count, true) : NULL;
 }
 
+static bool window_manager_window_list_is_resolved(struct window_manager *wm, uint32_t *window_list, int window_count)
+{
+    for (int i = 0; i < window_count; ++i) {
+        if (!window_manager_find_window(wm, window_list[i])) return false;
+    }
+
+    return true;
+}
+
 bool window_manager_add_existing_application_windows(struct space_manager *sm, struct window_manager *wm, struct application *application, int refresh_index)
 {
     bool result = false;
 
-    int global_window_count;
+    int global_window_count = 0;
     uint32_t *global_window_list = window_manager_existing_application_window_list(application, &global_window_count);
-    if (!global_window_list) return result;
+    if (!global_window_list) {
+
+        //
+        // NOTE(RobertMenke): An empty list means the window server has no windows for this application
+        // and there is nothing left to resolve. A null list with a non-zero count instead means we
+        // failed to read the display or space list, which is transient and says nothing about this
+        // application, so leave it on the refresh list.
+        //
+
+        if (refresh_index != -1 && global_window_count == 0) {
+            buf_del(wm->applications_to_refresh, refresh_index);
+            result = true;
+        }
+
+        return result;
+    }
 
     CFArrayRef window_list_ref = application_window_list(application);
     int window_count = window_list_ref ? CFArrayGetCount(window_list_ref) : 0;
 
     int empty_count = 0;
+    bool rejected_window = false;
     for (int i = 0; i < window_count; ++i) {
         AXUIElementRef window_ref = CFArrayGetValueAtIndex(window_list_ref, i);
         uint32_t window_id = ax_window_id(window_ref);
@@ -1636,7 +1676,9 @@ bool window_manager_add_existing_application_windows(struct space_manager *sm, s
         }
 
         if (!window_manager_find_window(wm, window_id)) {
-            window_manager_create_and_add_window(sm, wm, application, CFRetain(window_ref), window_id, false);
+            if (!window_manager_create_and_add_window(sm, wm, application, CFRetain(window_ref), window_id, false)) {
+                rejected_window = true;
+            }
         }
     }
 
@@ -1713,31 +1755,36 @@ bool window_manager_add_existing_application_windows(struct space_manager *sm, s
 
             if (ts_buf_len(app_window_list) > 0) {
                 debug("%s: workaround failed to resolve all windows for %s\n", __FUNCTION__, application->name);
-                buf_push(wm->applications_to_refresh, application);
+                window_manager_queue_application_for_refresh(wm, application);
             } else {
                 debug("%s: workaround resolved all windows for %s\n", __FUNCTION__, application->name);
             }
-        } else {
-            bool missing_window = false;
-
-            for (int i = 0; i < global_window_count; ++i) {
-                struct window *window = window_manager_find_window(wm, global_window_list[i]);
-                if (!window) {
-                    missing_window = true;
-                    break;
-                }
-            }
-
-            if (!missing_window) {
-                debug("%s: all windows for %s are now resolved\n", __FUNCTION__, application->name);
-                buf_del(wm->applications_to_refresh, refresh_index);
-                result = true;
-            }
         }
-    } else if (refresh_index != -1) {
-        debug("%s: all windows for %s are now resolved\n", __FUNCTION__, application->name);
-        buf_del(wm->applications_to_refresh, refresh_index);
-        result = true;
+    }
+
+    if (refresh_index != -1) {
+
+        //
+        // NOTE(RobertMenke): A window that we failed to resolve is missing from both counts, so equal
+        // counts do not mean that every window is accounted for. Check the window ids reported by the
+        // window server instead, otherwise the application is dropped from the refresh list while one
+        // of its windows is still unresolved, and it is never retried.
+        //
+        // Only spend an attempt when the AX API did hand us the window and we turned it down. When it
+        // is not offering the window at all, which is the case for a window on an inactive space, we
+        // keep retrying; that is the case this list exists for and it only resolves once the user
+        // visits the space.
+        //
+
+        if (window_manager_window_list_is_resolved(wm, global_window_list, global_window_count)) {
+            debug("%s: all windows for %s are now resolved\n", __FUNCTION__, application->name);
+            buf_del(wm->applications_to_refresh, refresh_index);
+            result = true;
+        } else if (rejected_window && ++application->refresh_attempts >= WINDOW_REFRESH_ATTEMPTS) {
+            debug("%s: giving up on unresolved windows for %s\n", __FUNCTION__, application->name);
+            buf_del(wm->applications_to_refresh, refresh_index);
+            result = true;
+        }
     }
 
     if (window_list_ref) CFRelease(window_list_ref);

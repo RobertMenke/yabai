@@ -74,6 +74,7 @@ struct application
     char *name;
     AXObserverRef observer_ref;
     uint8_t notification;
+    uint8_t refresh_attempts;
     bool is_observing;
     bool is_hidden;
     bool ax_retry;
